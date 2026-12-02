@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=CPU Pilot
+Comment=Live CPU performance monitor with turbo, governor and clock controls
+Exec=/usr/local/bin/cpupilot-gui
+Icon=utilities-system-monitor
+Terminal=false
+Categories=System;Monitor;

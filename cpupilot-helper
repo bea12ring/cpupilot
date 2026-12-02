@@ -1,0 +1,179 @@
+#!/usr/bin/python3 -I
+"""Root helper for cpupilot-gui. Invoked via pkexec; accepts only whitelisted, validated actions.
+
+  cpupilot-helper boost 0|1
+  cpupilot-helper smt on|off
+  cpupilot-helper governor <name>               (must be in scaling_available_governors)
+  cpupilot-helper maxfreq <kHz> | minfreq <kHz> (a listed P-state, or within hardware min..max)
+  cpupilot-helper online <cpu> 0|1              (cpu 1..N-1)
+  cpupilot-helper profile max|balanced|quiet
+  cpupilot-helper tune apply|revert             (runs /usr/local/sbin/cpupilot)
+
+Works with acpi-cpufreq, intel_pstate, amd-pstate and other cpufreq drivers.
+"""
+import glob, os, subprocess, sys
+
+CPU = "/sys/devices/system/cpu"
+
+
+def rd(p, d=""):
+    try:
+        return open(p).read().strip()
+    except OSError:
+        return d
+
+
+def wr(p, v):
+    with open(p, "w") as f:
+        f.write(str(v))
+
+
+def policies():
+    return sorted(glob.glob(f"{CPU}/cpufreq/policy[0-9]*")) or sorted(glob.glob(f"{CPU}/cpu[0-9]*/cpufreq"))
+
+
+def p0():
+    return policies()[0]
+
+
+def hw_range():
+    return int(rd(f"{p0()}/cpuinfo_min_freq", "0")), int(rd(f"{p0()}/cpuinfo_max_freq", "0"))
+
+
+def avail_freqs():
+    """Discrete P-states if the driver lists them (acpi-cpufreq), else None (pstate drivers take any value)."""
+    v = rd(f"{p0()}/scaling_available_frequencies")
+    return sorted(int(x) for x in v.split()) if v else None
+
+
+def valid_freq(f):
+    lo, hi = hw_range()
+    fl = avail_freqs()
+    return f in fl if fl else lo <= f <= hi
+
+
+def set_turbo(on):
+    if os.path.exists(f"{CPU}/intel_pstate/no_turbo"):
+        wr(f"{CPU}/intel_pstate/no_turbo", "0" if on else "1")
+    elif os.path.exists(f"{CPU}/cpufreq/boost"):
+        wr(f"{CPU}/cpufreq/boost", "1" if on else "0")
+    else:
+        per_policy = [p for p in policies() if os.path.exists(f"{p}/boost")]  # newer amd-pstate
+        if not per_policy:
+            raise OSError("this CPU/driver exposes no turbo control")
+        for p in per_policy:
+            wr(f"{p}/boost", "1" if on else "0")
+
+
+def governors():
+    return rd(f"{p0()}/scaling_available_governors").split()
+
+
+def set_all(name, value):
+    for p in policies():
+        if os.path.exists(f"{p}/{name}"):
+            wr(f"{p}/{name}", value)
+
+
+def set_epp(pref):
+    """Energy-performance preference (intel_pstate / amd-pstate active mode); ignored elsewhere."""
+    for p in policies():
+        if pref in rd(f"{p}/energy_performance_available_preferences").split() \
+                and rd(f"{p}/scaling_governor") != "performance":
+            wr(f"{p}/energy_performance_preference", pref)
+
+
+def set_freq_limits(lo, hi):
+    for p in policies():
+        if int(rd(f"{p}/scaling_min_freq", "0")) > hi:
+            wr(f"{p}/scaling_min_freq", lo)
+        wr(f"{p}/scaling_max_freq", hi)
+        wr(f"{p}/scaling_min_freq", lo)
+
+
+def balanced_governor():
+    g = governors()
+    return next((x for x in ("schedutil", "powersave", "ondemand", "conservative") if x in g), g[0])
+
+
+def quiet_cap():
+    """~60% of hardware max, snapped down to a real P-state when the driver lists them."""
+    lo, hi = hw_range()
+    target = max(lo, int(hi * 0.6))
+    fl = avail_freqs()
+    if fl:
+        under = [f for f in fl if f <= target]
+        return max(under) if under else min(fl)
+    return target
+
+
+def die(msg):
+    print(msg, file=sys.stderr)
+    sys.exit(2)
+
+
+def main(a):
+    if len(a) != 2 and not (len(a) == 3 and a[0] == "online"):
+        die(__doc__)
+    cmd = a[0]
+    lo, hi = hw_range()
+    if cmd == "boost" and a[1] in ("0", "1"):
+        set_turbo(a[1] == "1")
+    elif cmd == "smt" and a[1] in ("on", "off"):
+        wr(f"{CPU}/smt/control", a[1])
+    elif cmd == "governor" and a[1] in governors():
+        set_all("scaling_governor", a[1])
+    elif cmd in ("maxfreq", "minfreq") and a[1].isdigit() and valid_freq(int(a[1])):
+        f = int(a[1])
+        if cmd == "maxfreq":
+            set_freq_limits(min(int(rd(f"{p0()}/scaling_min_freq")), f), f)
+        else:
+            set_freq_limits(f, max(int(rd(f"{p0()}/scaling_max_freq")), f))
+    elif cmd == "online" and a[1].isdigit() and a[2] in ("0", "1"):
+        n = int(a[1])
+        if not (1 <= n < len(glob.glob(f"{CPU}/cpu[0-9]*"))):
+            die("bad cpu index")
+        wr(f"{CPU}/cpu{n}/online", a[2])
+    elif cmd == "profile" and a[1] in ("max", "balanced", "quiet"):
+        if a[1] == "max":
+            if rd(f"{CPU}/smt/control") in ("on", "off"):
+                wr(f"{CPU}/smt/control", "on")
+            for c in glob.glob(f"{CPU}/cpu[1-9]*/online"):
+                wr(c, "1")
+            try:
+                set_turbo(True)
+            except OSError:
+                pass
+            set_all("scaling_governor", "performance" if "performance" in governors() else balanced_governor())
+            set_freq_limits(lo, hi)
+        elif a[1] == "balanced":
+            try:
+                set_turbo(True)
+            except OSError:
+                pass
+            set_all("scaling_governor", balanced_governor())
+            set_freq_limits(lo, hi)
+            set_epp("balance_performance")
+        else:  # quiet: no turbo, ~60% clock cap -> cooler, quieter fan, longer battery
+            try:
+                set_turbo(False)
+            except OSError:
+                pass
+            set_all("scaling_governor", balanced_governor())
+            set_freq_limits(lo, quiet_cap())
+            set_epp("power")
+    elif cmd == "tune" and a[1] in ("apply", "revert"):
+        if not os.path.exists("/usr/local/sbin/cpupilot"):
+            die("cpupilot CLI not installed")
+        sys.exit(subprocess.run(["/usr/local/sbin/cpupilot", a[1]]).returncode)
+    else:
+        die(f"rejected: {' '.join(a)}")
+
+
+if __name__ == "__main__":
+    if os.geteuid() != 0:
+        die("must run as root (via pkexec)")
+    try:
+        main(sys.argv[1:])
+    except OSError as e:
+        die(f"failed: {e}")
