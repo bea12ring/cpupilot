@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=i7boost CPU Control
+Comment=Live CPU performance monitor and turbo/governor controls
+Exec=/home/zaim/i7boost/i7boost-gui
+Icon=utilities-system-monitor
+Terminal=false
+Categories=System;Monitor;

@@ -1,0 +1,470 @@
+#!/usr/bin/env python3
+"""i7boost-gui: live CPU performance dashboard and controls for the i7-620M."""
+import collections, glob, os, re, subprocess, threading, time
+
+import gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk, GLib, Gdk  # noqa: E402
+
+CPU = "/sys/devices/system/cpu"
+HELPER = "/usr/local/sbin/i7boost-helper"
+HERE = os.path.dirname(os.path.realpath(__file__))
+HIST = 120  # seconds of history in graphs
+COLORS = [(0.30, 0.60, 1.00), (1.00, 0.55, 0.24), (0.21, 0.70, 0.49), (0.62, 0.48, 0.92)]
+
+
+def rd(p, d=""):
+    try:
+        with open(p) as f:
+            return f.read().strip()
+    except OSError:
+        return d
+
+
+def ncpus():
+    return len(glob.glob(f"{CPU}/cpu[0-9]*"))
+
+
+def policy0():
+    return f"{CPU}/cpu0/cpufreq"
+
+
+def hwmon():
+    out = {}
+    for d in glob.glob("/sys/class/hwmon/hwmon*"):
+        name = rd(f"{d}/name")
+        if name == "coretemp":
+            for t in sorted(glob.glob(f"{d}/temp*_input")):
+                out[rd(t.replace("_input", "_label"), "temp")] = int(rd(t, "0")) / 1000
+        elif name == "dell_smm":
+            for f in glob.glob(f"{d}/fan*_input"):
+                out["fan"] = int(rd(f, "0"))
+    return out
+
+
+def throttles():
+    t = 0
+    for f in glob.glob(f"{CPU}/cpu*/thermal_throttle/*_throttle_count"):
+        v = rd(f)
+        t += int(v) if v.isdigit() else 0
+    return t
+
+
+def topology():
+    """cpu index -> physical core id"""
+    return {i: rd(f"{CPU}/cpu{i}/topology/core_id", "?") for i in range(ncpus())}
+
+
+# ------------------------------------------------------------------ graph widget
+class Graph(Gtk.DrawingArea):
+    def __init__(self, title, unit, ymin, ymax, marks=(), height=150):
+        super().__init__()
+        self.title, self.unit, self.ymin, self.ymax, self.marks = title, unit, ymin, ymax, marks
+        self.series = collections.OrderedDict()  # name -> (color, deque)
+        self.set_size_request(380, height)
+        self.connect("draw", self.on_draw)
+
+    def push(self, name, value, color):
+        if name not in self.series:
+            self.series[name] = (color, collections.deque([None] * HIST, maxlen=HIST))
+        self.series[name][1].append(value)
+
+    def on_draw(self, _w, cr):
+        w, h = self.get_allocated_width(), self.get_allocated_height()
+        L, R, T, B = 44, 8, 22, 6
+        cr.set_source_rgb(0.12, 0.125, 0.145)
+        cr.rectangle(0, 0, w, h)
+        cr.fill()
+        gw, gh = w - L - R, h - T - B
+        y = lambda v: T + gh * (1 - (v - self.ymin) / (self.ymax - self.ymin))
+        cr.select_font_face("Sans")
+        cr.set_font_size(10)
+        # grid
+        for i in range(5):
+            v = self.ymin + (self.ymax - self.ymin) * i / 4
+            cr.set_source_rgb(0.24, 0.25, 0.28)
+            cr.set_line_width(1)
+            cr.move_to(L, y(v) + 0.5)
+            cr.line_to(w - R, y(v) + 0.5)
+            cr.stroke()
+            cr.set_source_rgb(0.6, 0.62, 0.68)
+            cr.move_to(4, y(v) + 4)
+            cr.show_text(f"{v:.0f}")
+        for v, label in self.marks:
+            cr.set_source_rgba(1, 0.35, 0.35, 0.8)
+            cr.set_dash([4, 3])
+            cr.move_to(L, y(v))
+            cr.line_to(w - R, y(v))
+            cr.stroke()
+            cr.set_dash([])
+            cr.move_to(w - R - 4 - len(label) * 5.5, y(v) - 3)
+            cr.show_text(label)
+        # title + legend
+        cr.set_font_size(11)
+        cr.set_source_rgb(0.9, 0.9, 0.93)
+        cr.move_to(L, 15)
+        cr.show_text(f"{self.title} ({self.unit})")
+        x = L + 10 + cr.text_extents(f"{self.title} ({self.unit})").x_advance
+        for name, (col, data) in self.series.items():
+            last = next((v for v in reversed(data) if v is not None), None)
+            cr.set_source_rgb(*col)
+            cr.rectangle(x, 7, 9, 9)
+            cr.fill()
+            txt = f"{name} {last:.0f}" if last is not None else name
+            cr.move_to(x + 12, 15)
+            cr.show_text(txt)
+            x += 22 + cr.text_extents(txt).x_advance
+        # lines
+        cr.set_line_width(1.6)
+        for name, (col, data) in self.series.items():
+            cr.set_source_rgb(*col)
+            started = False
+            for i, v in enumerate(data):
+                if v is None:
+                    started = False
+                    continue
+                px = L + gw * i / (HIST - 1)
+                py = y(max(self.ymin, min(self.ymax, v)))
+                (cr.line_to if started else cr.move_to)(px, py)
+                started = True
+            cr.stroke()
+
+
+# ------------------------------------------------------------------ main window
+class App(Gtk.Window):
+    def __init__(self):
+        super().__init__(title="i7boost")
+        self.set_default_size(1080, 720)
+        self.set_icon_name("utilities-system-monitor")
+        self.syncing = False
+        self.prev_stat = {}
+        self.base_throttle = throttles()
+        self.n = ncpus()
+        self.topo = topology()
+        self.avail_freqs = sorted(int(x) for x in rd(f"{policy0()}/scaling_available_frequencies").split())
+        self.max_f = max(self.avail_freqs) if self.avail_freqs else 0
+
+        css = Gtk.CssProvider()
+        css.load_from_data(b"""
+            .big { font-size: 22px; font-weight: bold; }
+            .dim { opacity: 0.65; }
+            .stat { font-size: 15px; font-weight: bold; }
+            .hot { color: #ff5c5c; } .warm { color: #ffb347; } .ok { color: #4cc38a; }
+            .card { padding: 8px; }
+            .mono { font-family: monospace; font-size: 11px; }
+        """)
+        Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+        hb = Gtk.HeaderBar(show_close_button=True, title="i7boost")
+        model = next((l.split(":", 1)[1].strip() for l in open("/proc/cpuinfo") if l.startswith("model name")), "CPU")
+        hb.set_subtitle(re.sub(r"\s+", " ", model))
+        self.set_titlebar(hb)
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.add(root)
+        self.infobar = Gtk.InfoBar(message_type=Gtk.MessageType.WARNING, show_close_button=False)
+        self.infobar.get_content_area().add(Gtk.Label(label="Controls need the i7boost helper installed (one-time, asks for your password)."))
+        self.infobar.add_button("Install helper", 1)
+        self.infobar.connect("response", lambda *_: self.install_helper())
+        root.pack_start(self.infobar, False, False, 0)
+
+        body = Gtk.Box(spacing=12, margin=12)
+        root.pack_start(body, True, True, 0)
+        body.pack_start(self.build_live(), True, True, 0)
+        sw = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
+        sw.set_size_request(340, -1)
+        sw.add(self.build_controls())
+        body.pack_start(sw, False, False, 0)
+
+        self.status = Gtk.Label(xalign=0, margin=6)
+        self.status.get_style_context().add_class("dim")
+        root.pack_start(self.status, False, False, 0)
+
+        self.tick()
+        GLib.timeout_add(1000, self.tick)
+
+    # ---------------- layout
+    def build_live(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        cards = Gtk.Grid(column_spacing=8, column_homogeneous=True)
+        self.cards = []
+        for i in range(self.n):
+            fr = Gtk.Frame(label=f" CPU{i} · core {self.topo[i]} ")
+            v = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+            v.get_style_context().add_class("card")
+            f = Gtk.Label(label="—", xalign=0)
+            f.get_style_context().add_class("big")
+            bar = Gtk.LevelBar(min_value=0, max_value=100)
+            u = Gtk.Label(label="", xalign=0)
+            u.get_style_context().add_class("dim")
+            v.pack_start(f, False, False, 0)
+            v.pack_start(bar, False, False, 0)
+            v.pack_start(u, False, False, 0)
+            fr.add(v)
+            cards.attach(fr, i, 0, 1, 1)
+            self.cards.append((f, bar, u))
+        box.pack_start(cards, False, False, 0)
+
+        stats = Gtk.Grid(column_spacing=18, row_spacing=2, column_homogeneous=True)
+        self.stats = {}
+        for col, key in enumerate(["Package", "Fan", "Throttles", "Load", "RAM", "Swap"]):
+            t = Gtk.Label(label=key, xalign=0)
+            t.get_style_context().add_class("dim")
+            v = Gtk.Label(label="—", xalign=0)
+            v.get_style_context().add_class("stat")
+            stats.attach(t, col, 0, 1, 1)
+            stats.attach(v, col, 1, 1, 1)
+            self.stats[key] = v
+        box.pack_start(stats, False, False, 0)
+
+        top = self.max_f / 1000
+        self.g_freq = Graph("Clock speed", "MHz", 0, 3500, [(3333, "max turbo 3333"), (2661, "turbo step / base")], 170)
+        self.g_load = Graph("CPU usage", "%", 0, 100, (), 130)
+        self.g_temp = Graph("Temperature", "°C", 30, 105, [(95, "high 95")], 140)
+        for g in (self.g_freq, self.g_load, self.g_temp):
+            box.pack_start(g, True, True, 0)
+        self.top_mhz = top
+        return box
+
+    def row(self, grid, r, text, widget, hint=None):
+        lab = Gtk.Label(label=text, xalign=0, hexpand=True)
+        grid.attach(lab, 0, r, 1, 1)
+        widget.set_halign(Gtk.Align.END)
+        widget.set_valign(Gtk.Align.CENTER)
+        grid.attach(widget, 1, r, 1, 1)
+        if hint:
+            lab.set_tooltip_text(hint)
+            widget.set_tooltip_text(hint)
+
+    def build_controls(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, margin_end=6)
+
+        fr = Gtk.Frame(label=" Quick profiles ")
+        pb = Gtk.Box(spacing=6, margin=8, homogeneous=True)
+        for name, key, tip in (("Max\nperformance", "max", "Turbo on, performance governor, all threads online"),
+                               ("Balanced", "balanced", "Turbo on, schedutil governor: fast when busy, saves power when idle"),
+                               ("Cool &\nquiet", "quiet", "Turbo off, clock capped ~1.7 GHz: cooler, quieter fan, longer battery")):
+            b = Gtk.Button(label=name, tooltip_text=tip)
+            b.get_child().set_justify(Gtk.Justification.CENTER)
+            b.connect("clicked", lambda _b, k=key: self.helper("profile", k))
+            pb.pack_start(b, True, True, 0)
+        fr.add(pb)
+        box.pack_start(fr, False, False, 0)
+
+        fr = Gtk.Frame(label=" CPU controls ")
+        g = Gtk.Grid(row_spacing=10, column_spacing=10, margin=10)
+        self.sw_boost = Gtk.Switch()
+        self.sw_boost.connect("notify::active", lambda s, _p: self.user_change("boost", "1" if s.get_active() else "0"))
+        self.row(g, 0, "Turbo Boost", self.sw_boost, "Lets the CPU run above 2.67 GHz (up to 3.33 GHz on one core)")
+        self.sw_smt = Gtk.Switch()
+        self.sw_smt.connect("notify::active", lambda s, _p: self.user_change("smt", "on" if s.get_active() else "off"))
+        self.row(g, 1, "Hyper-Threading", self.sw_smt, "2 threads per core. Off = 2 threads total; rarely faster")
+        self.cb_gov = Gtk.ComboBoxText()
+        for gname in rd(f"{policy0()}/scaling_available_governors").split():
+            self.cb_gov.append(gname, gname)
+        self.cb_gov.connect("changed", lambda c: self.user_change("governor", c.get_active_id()))
+        self.row(g, 2, "Governor", self.cb_gov, "performance = always top speed; schedutil = scales with load")
+        self.cb_max = Gtk.ComboBoxText()
+        self.cb_min = Gtk.ComboBoxText()
+        for f in sorted(self.avail_freqs, reverse=True):
+            lbl = f"{f // 1000} MHz" + (" (turbo)" if f == self.max_f and len(self.avail_freqs) > 1 else "")
+            self.cb_max.append(str(f), lbl)
+            self.cb_min.append(str(f), lbl)
+        self.cb_max.connect("changed", lambda c: self.user_change("maxfreq", c.get_active_id()))
+        self.cb_min.connect("changed", lambda c: self.user_change("minfreq", c.get_active_id()))
+        self.row(g, 3, "Max clock", self.cb_max, "Cap below the top step to disable turbo and run cooler")
+        self.row(g, 4, "Min clock", self.cb_min)
+        self.sw_online = {}
+        for i in range(1, self.n):
+            s = Gtk.Switch()
+            s.connect("notify::active", lambda s, _p, i=i: self.user_change("online", str(i), "1" if s.get_active() else "0"))
+            self.row(g, 4 + i, f"CPU{i} online (core {self.topo[i]})", s)
+            self.sw_online[i] = s
+        fr.add(g)
+        box.pack_start(fr, False, False, 0)
+
+        fr = Gtk.Frame(label=" Benchmark ")
+        v = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, margin=8)
+        hb = Gtk.Box(spacing=8)
+        self.bench_btn = Gtk.Button(label="Run benchmark (~10 s)")
+        self.bench_btn.connect("clicked", lambda *_: self.run_bench())
+        self.bench_spin = Gtk.Spinner()
+        hb.pack_start(self.bench_btn, False, False, 0)
+        hb.pack_start(self.bench_spin, False, False, 0)
+        v.pack_start(hb, False, False, 0)
+        self.bench_out = Gtk.Label(label="Compare scores before/after changing settings.\nClose heavy apps (Chrome) for stable numbers.",
+                                   xalign=0, selectable=True, wrap=True)
+        self.bench_out.get_style_context().add_class("mono")
+        v.pack_start(self.bench_out, False, False, 0)
+        fr.add(v)
+        box.pack_start(fr, False, False, 0)
+
+        fr = Gtk.Frame(label=" System tuning (persistent) ")
+        v = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, margin=8)
+        lab = Gtk.Label(label="Memory/swap/SSD tuning, zram lz4, performance governor at every boot. "
+                              "Fully reversible.", xalign=0, wrap=True)
+        lab.get_style_context().add_class("dim")
+        v.pack_start(lab, False, False, 0)
+        hb = Gtk.Box(spacing=6, homogeneous=True)
+        ba = Gtk.Button(label="Apply tuning")
+        ba.connect("clicked", lambda *_: self.helper("tune", "apply", show=True))
+        br = Gtk.Button(label="Revert tuning")
+        br.connect("clicked", lambda *_: self.helper("tune", "revert", show=True))
+        hb.pack_start(ba, True, True, 0)
+        hb.pack_start(br, True, True, 0)
+        v.pack_start(hb, False, False, 0)
+        self.tune_state = Gtk.Label(xalign=0)
+        v.pack_start(self.tune_state, False, False, 0)
+        fr.add(v)
+        box.pack_start(fr, False, False, 0)
+        lab = Gtk.Label(label="Changes from CPU controls and profiles last until reboot.", xalign=0, wrap=True)
+        lab.get_style_context().add_class("dim")
+        box.pack_start(lab, False, False, 0)
+        return box
+
+    # ---------------- actions
+    def user_change(self, *args):
+        if self.syncing or args[-1] is None:
+            return
+        self.helper(*args)
+
+    def helper(self, *args, show=False):
+        if not os.path.exists(HELPER):
+            self.install_helper()
+            return
+        self.status.set_text(f"applying: {' '.join(args)} …")
+
+        def work():
+            r = subprocess.run(["pkexec", HELPER, *args], capture_output=True, text=True)
+            GLib.idle_add(self.helper_done, args, r, show)
+        threading.Thread(target=work, daemon=True).start()
+
+    def helper_done(self, args, r, show):
+        if r.returncode == 0:
+            self.status.set_text(f"done: {' '.join(args)}")
+        elif r.returncode in (126, 127):
+            self.status.set_text("cancelled (password not given)")
+        else:
+            self.status.set_text(f"failed: {' '.join(args)}: {(r.stderr or r.stdout).strip().splitlines()[-1:]}")
+        if show and (r.stdout or r.stderr):
+            d = Gtk.MessageDialog(transient_for=self, message_type=Gtk.MessageType.INFO,
+                                  buttons=Gtk.ButtonsType.OK, text=f"i7boost {' '.join(args)}")
+            d.format_secondary_text(re.sub(r"\x1b\[[0-9;]*m", "", (r.stdout + r.stderr).strip()))
+            d.run()
+            d.destroy()
+        self.sync_controls()
+        return False
+
+    def install_helper(self):
+        self.status.set_text("installing helper …")
+
+        def work():
+            r = subprocess.run(["pkexec", "/bin/sh", os.path.join(HERE, "install.sh")], capture_output=True, text=True)
+            GLib.idle_add(lambda: (self.status.set_text("helper installed" if r.returncode == 0 else
+                                                        f"install failed: {r.stderr.strip()}"), self.sync_controls(), False)[-1])
+        threading.Thread(target=work, daemon=True).start()
+
+    def run_bench(self):
+        self.bench_btn.set_sensitive(False)
+        self.bench_spin.start()
+        self.bench_out.set_text("running…")
+
+        def work():
+            r = subprocess.run([os.path.join(HERE, "i7boost"), "bench", "--quick"], capture_output=True, text=True)
+            out = re.sub(r"\x1b\[[0-9;]*m", "", r.stdout + r.stderr)
+            lines = [l for l in out.splitlines() if l.strip() and not l.startswith(("  running", "compiling", "saved"))]
+            GLib.idle_add(self.bench_done, "\n".join(lines))
+        threading.Thread(target=work, daemon=True).start()
+
+    def bench_done(self, text):
+        self.bench_out.set_text(text)
+        self.bench_spin.stop()
+        self.bench_btn.set_sensitive(True)
+        return False
+
+    # ---------------- refresh
+    def sync_controls(self):
+        self.syncing = True
+        try:
+            self.infobar.set_visible(not os.path.exists(HELPER))
+            self.infobar.set_no_show_all(True)
+            self.sw_boost.set_active(rd(f"{CPU}/cpufreq/boost") == "1")
+            smt = rd(f"{CPU}/smt/control")
+            self.sw_smt.set_active(smt == "on")
+            self.sw_smt.set_sensitive(smt in ("on", "off"))
+            for cb, f in ((self.cb_gov, "scaling_governor"), (self.cb_max, "scaling_max_freq"), (self.cb_min, "scaling_min_freq")):
+                v = rd(f"{policy0()}/{f}")
+                if v and cb.get_active_id() != v and not cb.props.popup_shown:
+                    cb.set_active_id(v)
+            for i, s in self.sw_online.items():
+                s.set_active(rd(f"{CPU}/cpu{i}/online", "1") == "1")
+            tuned = os.path.exists("/etc/systemd/system/i7boost.service")
+            self.tune_state.set_markup(f"Status: <b>{'applied' if tuned else 'not applied'}</b>")
+        finally:
+            self.syncing = False
+
+    def tick(self):
+        # per-cpu usage from /proc/stat
+        stat = {}
+        for l in open("/proc/stat"):
+            if l.startswith("cpu") and l[3] != " ":
+                p = l.split()
+                vals = list(map(int, p[1:]))
+                stat[int(p[0][3:])] = (sum(vals), vals[3] + vals[4])
+        total_busy = []
+        for i in range(self.n):
+            f_lab, bar, u_lab = self.cards[i]
+            online = rd(f"{CPU}/cpu{i}/online", "1") == "1"
+            mhz = int(rd(f"{CPU}/cpu{i}/cpufreq/scaling_cur_freq", "0")) // 1000 if online else 0
+            use = None
+            if i in stat and i in self.prev_stat:
+                dt = stat[i][0] - self.prev_stat[i][0]
+                di = stat[i][1] - self.prev_stat[i][1]
+                use = 100 * (1 - di / dt) if dt > 0 else 0
+            if not online:
+                f_lab.set_text("offline")
+                bar.set_value(0)
+                u_lab.set_text("")
+            else:
+                f_lab.set_text(f"{mhz} MHz")
+                bar.set_value(use or 0)
+                tag = " · turbo" if mhz > 2700 else ""
+                u_lab.set_text(f"{use or 0:.0f}% busy{tag}")
+                if use is not None:
+                    total_busy.append(use)
+            col = COLORS[i % len(COLORS)]
+            self.g_freq.push(f"cpu{i}", mhz if online else None, col)
+        self.prev_stat = stat
+        self.g_load.push("all", sum(total_busy) / len(total_busy) if total_busy else 0, COLORS[2])
+
+        h = hwmon()
+        cores = [(k, v) for k, v in h.items() if k.startswith("Core")]
+        for j, (k, v) in enumerate(cores):
+            self.g_temp.push(k, v, COLORS[(j + 1) % len(COLORS)])
+        hot = max([v for _, v in cores] or [0])
+        st = self.stats["Package"]
+        st.set_text(f"{hot:.0f}°C")
+        for c in ("hot", "warm", "ok"):
+            st.get_style_context().remove_class(c)
+        st.get_style_context().add_class("hot" if hot >= 90 else "warm" if hot >= 75 else "ok")
+        self.stats["Fan"].set_text(f"{h['fan']} rpm" if "fan" in h else "n/a")
+        tc = throttles()
+        self.stats["Throttles"].set_text(f"{tc}" + (f" (+{tc - self.base_throttle})" if tc > self.base_throttle else ""))
+        self.stats["Load"].set_text(rd("/proc/loadavg").split()[0])
+        mem = {l.split(":")[0]: int(l.split()[1]) for l in open("/proc/meminfo")}
+        self.stats["RAM"].set_text(f"{(mem['MemTotal'] - mem['MemAvailable']) / 1048576:.1f}/{mem['MemTotal'] / 1048576:.1f} G")
+        self.stats["Swap"].set_text(f"{(mem['SwapTotal'] - mem['SwapFree']) / 1048576:.1f} G")
+        for g in (self.g_freq, self.g_load, self.g_temp):
+            g.queue_draw()
+        self.sync_controls()
+        if not self.status.get_text():
+            self.status.set_text("Live view refreshes every second. Hover controls for explanations.")
+        return True
+
+
+if __name__ == "__main__":
+    win = App()
+    win.connect("destroy", Gtk.main_quit)
+    win.show_all()
+    win.sync_controls()
+    Gtk.main()
