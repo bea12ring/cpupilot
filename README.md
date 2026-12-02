@@ -1,39 +1,48 @@
-# i7boost — tuning for the i7-620M (Dell Vostro 3400, Debian 13)
+# CPU Pilot
 
-A desktop app and CLI to watch and control an old Intel Core i7-620M (Arrandale, 2C/4T) on Linux.
+A Linux desktop app and CLI to watch your CPU live and control turbo, governor,
+clock limits, Hyper-Threading/SMT and cores — plus a benchmark and reversible system tuning.
 
-## GUI: `i7boost-gui` (GTK3)
+Works on Intel and AMD CPUs with any standard cpufreq driver:
+`acpi-cpufreq` (older Intel/AMD), `intel_pstate` (Intel 2012+), `amd-pstate` (Ryzen).
+Controls a driver doesn't expose (e.g. turbo on some VMs) are greyed out automatically.
+Developed and tested on an Intel Core i7-620M (Dell Vostro 3400, Debian 13).
 
-- Live per-thread clock/usage, temperatures, fan rpm, thermal-throttle count, RAM/swap
-- 2-minute graphs of clock speed, CPU usage and temperature
+## GUI: `cpupilot-gui` (GTK3)
+
+- Live per-thread clock/usage, temperatures (coretemp, k10temp, zenpower, ARM thermal),
+  fan rpm, thermal-throttle count, load, RAM/swap
+- 2-minute graphs of clock speed (with base-clock line), CPU usage and temperature
 - Turbo Boost and Hyper-Threading switches, governor, max/min clock, per-CPU online switches
-- Profiles: Max performance / Balanced / Cool & quiet
+- Profiles: Max performance / Balanced / Cool & quiet (turbo off, ~60% clock cap)
 - Built-in benchmark, and Apply/Revert of the persistent tuning below
 
-Setup (Debian/Ubuntu, needs `python3-gi`, `gcc`, a polkit agent):
+Setup (Debian/Ubuntu: needs `python3-gi`, `gcc`, and a polkit agent, which every desktop has):
 
-    git clone <this repo> ~/i7boost && cd ~/i7boost
-    sudo ./install.sh          # root helper + polkit rule (password prompt for changes)
-    ./i7boost-gui              # or copy i7boost.desktop to ~/Desktop (edit Exec= path)
+    git clone https://github.com/bea12ring/cpupilot && cd cpupilot
+    sudo ./install.sh          # installs GUI, CLI, root helper, polkit rule, menu entry
+    cpupilot-gui               # or open "CPU Pilot" from the app menu
 
+Changing a setting asks for your password (remembered for a few minutes).
 Control changes last until reboot; "Apply tuning" persists.
 
-## CLI: `i7boost`
+## CLI: `cpupilot`
 
-    i7boost status            # current state + suggestions (no root)
-    i7boost monitor           # live clocks/temps/fan/throttling (Ctrl-C to quit)
-    i7boost bench [--quick]   # int/float/memory benchmark, 1 vs 4 threads; compares with your first run
+    cpupilot status            # current state + suggestions (no root)
+    cpupilot monitor           # live clocks/temps/fan/throttling (Ctrl-C to quit)
+    cpupilot bench [--quick]   # int/float/memory benchmark, 1 vs all threads; compares with your first run
 
-    sudo ~/i7boost/i7boost apply                     # performance profile (plugged in)
-    sudo ~/i7boost/i7boost apply --profile balanced  # schedutil governor (battery)
+    sudo cpupilot apply                     # performance profile (plugged in)
+    sudo cpupilot apply --profile balanced  # schedutil/powersave governor (battery)
          ... --trim-services     # also disable ModemManager, cups-browsed, fwupd
          ... --mitigations-off   # UNSAFE speed-up: boot without Spectre/Meltdown/MDS mitigations
-    sudo i7boost revert          # undo everything (backup in /var/lib/i7boost)
+    sudo cpupilot revert         # undo everything (backup in /var/lib/cpupilot)
 
-What apply changes: performance governor + turbo, THP=madvise, SSD I/O scheduler none,
-sysctl (/etc/sysctl.d/90-i7boost.conf: swappiness 150 for zram, page-cluster 0,
-vfs_cache_pressure 50, dirty ratios 5/10, nmi_watchdog 0), zram lz4 at 50% RAM,
-and an i7boost.service that reapplies the sysfs settings at boot.
+What apply changes: governor + turbo, THP=madvise, SSD I/O scheduler none,
+sysctl (/etc/sysctl.d/90-cpupilot.conf: vfs_cache_pressure 50, dirty ratios 5/10,
+nmi_watchdog 0; plus swappiness 150 and page-cluster 0 only when swap is on zram),
+zram lz4 at 50% RAM (if zram-tools is used), and a cpupilot.service that reapplies
+the sysfs settings at boot.
 
 Hardware tip: if `status`/`monitor` show throttle events or cores >90°C under load,
 clean the fan and repaste: that matters more than any software setting.

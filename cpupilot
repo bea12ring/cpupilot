@@ -1,31 +1,33 @@
 #!/usr/bin/env python3
-"""i7boost - squeeze the most out of an Intel Core i7-620M (Arrandale, 2C/4T) laptop.
+"""cpupilot - see and squeeze the most out of your CPU on Linux (Intel or AMD, any cpufreq driver).
 
-  i7boost status                 what the CPU/RAM/thermals are doing now, and what can be improved
-  i7boost monitor                live per-core clock, temperature, fan and throttle view
-  i7boost bench [--quick]        CPU/FP/memory benchmark, 1 thread and all threads; keeps history
-  sudo i7boost apply [opts]      apply tuning now and at every boot (backs up everything first)
-  sudo i7boost revert            undo everything apply did
+  cpupilot status                 what the CPU/RAM/thermals are doing now, and what can be improved
+  cpupilot monitor                live per-core clock, temperature, fan and throttle view
+  cpupilot bench [--quick]        CPU/FP/memory benchmark, 1 thread and all threads; keeps history
+  sudo cpupilot apply [opts]      apply tuning now and at every boot (backs up everything first)
+  sudo cpupilot revert            undo everything apply did
 """
 import argparse, glob, json, os, re, shutil, subprocess, sys, time
 
-NAME = "i7boost"
-STATE_DIR = "/var/lib/i7boost"
+NAME = "cpupilot"
+STATE_DIR = "/var/lib/cpupilot"
 BACKUP = f"{STATE_DIR}/backup.json"
-SYSCTL_FILE = "/etc/sysctl.d/90-i7boost.conf"
-UNIT_FILE = "/etc/systemd/system/i7boost.service"
-INSTALLED = "/usr/local/sbin/i7boost"
+SYSCTL_FILE = "/etc/sysctl.d/90-cpupilot.conf"
+UNIT_FILE = "/etc/systemd/system/cpupilot.service"
+INSTALLED = "/usr/local/sbin/cpupilot"
 ZRAM_CONF = "/etc/default/zramswap"
 GRUB = "/etc/default/grub"
-CACHE = os.path.expanduser("~/.cache/i7boost")
+CACHE = os.path.expanduser("~/.cache/cpupilot")
 HERE = os.path.dirname(os.path.realpath(__file__))
 CPU = "/sys/devices/system/cpu"
 THP = "/sys/kernel/mm/transparent_hugepage/enabled"
 
-# Kernel VM tuning for 8 GB RAM + zram swap + SATA SSD.
-SYSCTL = {
+# Kernel VM tuning for desktop responsiveness. The swap entries are added only when zram is in use.
+ZRAM_SYSCTL = {
     "vm.swappiness": "150",           # zram is far faster than evicting page cache; prefer it
     "vm.page-cluster": "0",           # no swap readahead: pointless on zram, costs CPU
+}
+SYSCTL = {
     "vm.vfs_cache_pressure": "50",    # keep dentries/inodes cached: snappier file access
     "vm.dirty_background_ratio": "5", # flush writes earlier in smaller chunks
     "vm.dirty_ratio": "10",           #   -> fewer multi-second write stalls
@@ -33,9 +35,9 @@ SYSCTL = {
 }
 # Services that cost RAM/CPU wakeups and are rarely needed on this laptop.
 TRIM_SERVICES = {
-    "ModemManager.service": "3G/4G modem manager (no modem in a Vostro 3400 unless you added one)",
+    "ModemManager.service": "3G/4G modem manager (only needed with a mobile-broadband modem)",
     "cups-browsed.service": "auto-discovers network printers (CUPS itself keeps working)",
-    "fwupd.service": "firmware updater daemon (this 2010 machine gets no LVFS firmware)",
+    "fwupd.service": "firmware-update daemon (run `fwupdmgr update` by hand when you want updates)",
 }
 
 C = {"b": "\033[1m", "g": "\033[32m", "y": "\033[33m", "r": "\033[31m", "d": "\033[2m", "0": "\033[0m"}
@@ -64,19 +66,65 @@ def sh(*cmd, check=False):
     return subprocess.run(cmd, capture_output=True, text=True, check=check)
 
 
+TEMP_CHIPS = ("coretemp", "k10temp", "zenpower", "cpu_thermal", "soc_thermal")
+
+
 def hwmon():
-    """Return {label: value} for coretemp cores, Dell fan RPM and fan pwm."""
+    """Return {label: °C} for CPU temperature sensors plus "Fan rpm" from the first fan found."""
     out = {}
-    for d in glob.glob("/sys/class/hwmon/hwmon*"):
+    for d in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
         name = rd(f"{d}/name", "")
-        if name == "coretemp":
+        if name in TEMP_CHIPS:
             for t in sorted(glob.glob(f"{d}/temp*_input")):
-                label = rd(t.replace("_input", "_label"), "temp")
+                label = rd(t.replace("_input", "_label"), "") or ("CPU" if name != "coretemp" else "temp")
                 out[label] = int(rd(t, "0")) / 1000
-        elif name == "dell_smm":
-            for fan in glob.glob(f"{d}/fan*_input"):
-                out["Fan rpm"] = int(rd(fan, "0"))
+        for fan in sorted(glob.glob(f"{d}/fan*_input")):
+            rpm = rd(fan, "")
+            if rpm.isdigit() and "Fan rpm" not in out:
+                out["Fan rpm"] = int(rpm)
+    if not any(k != "Fan rpm" for k in out):   # fall back to ACPI thermal zone
+        z = rd("/sys/class/thermal/thermal_zone0/temp", "")
+        if z.lstrip("-").isdigit():
+            out["CPU"] = int(z) / 1000
     return out
+
+
+def cpu_temps(h):
+    return [v for k, v in h.items() if k != "Fan rpm"]
+
+
+def turbo_state():
+    """True/False if the driver exposes turbo control, else None."""
+    nt = rd(f"{CPU}/intel_pstate/no_turbo", "")
+    if nt in ("0", "1"):
+        return nt == "0"
+    b = rd(f"{CPU}/cpufreq/boost", "") or rd(f"{CPU}/cpu0/cpufreq/boost", "")
+    return b == "1" if b in ("0", "1") else None
+
+
+def set_turbo_on():
+    if os.path.exists(f"{CPU}/intel_pstate/no_turbo"):
+        wr(f"{CPU}/intel_pstate/no_turbo", "0")
+    elif os.path.exists(f"{CPU}/cpufreq/boost"):
+        wr(f"{CPU}/cpufreq/boost", "1")
+    else:
+        for b in glob.glob(f"{CPU}/cpufreq/policy*/boost"):
+            wr(b, "1")
+
+
+def zram_swap():
+    return any(l.startswith("/dev/zram") for l in open("/proc/swaps"))
+
+
+def sysctl_target():
+    return {**(ZRAM_SYSCTL if zram_swap() else {}), **SYSCTL}
+
+
+def pick_governor(profile):
+    av = rd(f"{CPU}/cpu0/cpufreq/scaling_available_governors", "").split()
+    if profile == "performance" and "performance" in av:
+        return "performance"
+    return next((g for g in ("schedutil", "powersave", "ondemand") if g in av), av[0] if av else "performance")
 
 
 def throttle_counts():
@@ -98,14 +146,16 @@ def cmd_status(_):
     c0 = f"{CPU}/cpu0/cpufreq"
     model = next((l.split(":", 1)[1].strip() for l in open("/proc/cpuinfo") if l.startswith("model name")), "?")
     gov = rd(f"{c0}/scaling_governor")
-    boost = rd(f"{CPU}/cpufreq/boost")
+    boost = turbo_state()
     maxf = int(rd(f"{c0}/cpuinfo_max_freq", "0")) // 1000
+    base = rd(f"{c0}/base_frequency", "")
     print(f"{C['b']}{model}{C['0']}  ({len(cpus())} threads)")
     print(f"  driver {rd(f'{c0}/scaling_driver')}, governor {C['b']}{gov}{C['0']}, "
-          f"turbo {'on' if boost == '1' else C['r'] + 'OFF' + C['0']}, max {maxf} MHz (turbo state; real turbo up to 3333 MHz)")
+          f"turbo {'n/a' if boost is None else 'on' if boost else C['r'] + 'OFF' + C['0']}, "
+          f"hardware max {maxf} MHz" + (f", base {int(base) // 1000} MHz" if base.isdigit() else ""))
     print(f"  clocks now: {', '.join(f'{f}' for f in freqs())} MHz")
     h = hwmon()
-    temps = [f"{k} {v:.0f}°C" for k, v in h.items() if k != "Fan rpm"]
+    temps = [f"{k} {v:.0f}°C" for k, v in h.items() if k != "Fan rpm"] or ["no sensor found"]
     print(f"  thermals: {', '.join(temps)}" + (f", fan {h['Fan rpm']} rpm" if "Fan rpm" in h else ""))
     tc = throttle_counts()
     print(f"  thermal throttle events since boot: {C['r'] if tc else C['g']}{tc}{C['0']}")
@@ -127,24 +177,25 @@ def cmd_status(_):
 
     print(f"\n{C['b']}Suggestions{C['0']}")
     tips = []
-    if gov != "performance":
-        tips.append("governor is not 'performance': `sudo i7boost apply` pins the CPU at its turbo P-state")
-    if boost != "1":
-        tips.append("turbo is disabled: `sudo i7boost apply` enables it")
-    sysctl_now = {k: rd("/proc/sys/" + k.replace(".", "/")) for k in SYSCTL}
-    off = [k for k, v in SYSCTL.items() if sysctl_now[k] != v]
+    if gov != pick_governor("performance"):
+        tips.append(f"governor is '{gov}': `sudo cpupilot apply` keeps the CPU at its top speed")
+    if boost is False:
+        tips.append("turbo is disabled: `sudo cpupilot apply` enables it")
+    target = sysctl_target()
+    sysctl_now = {k: rd("/proc/sys/" + k.replace(".", "/")) for k in target}
+    off = [k for k, v in target.items() if sysctl_now[k] != v]
     if off:
-        tips.append(f"{len(off)} kernel VM settings not tuned ({', '.join(off)}): `sudo i7boost apply`")
+        tips.append(f"{len(off)} kernel VM settings not tuned ({', '.join(off)}): `sudo cpupilot apply`")
     if "[always]" in (rd(THP) or ""):
         tips.append("transparent hugepages = always (causes compaction stalls): apply sets madvise")
     if os.path.exists("/sys/block/zram0") and "[lz4]" not in rd("/sys/block/zram0/comp_algorithm", ""):
-        tips.append("zram uses zstd; lz4 is ~3x faster to (de)compress on this CPU: apply switches it (after reboot)")
+        tips.append("zram uses a slower compressor; lz4 is ~3x faster to (de)compress: apply switches it (after reboot)")
     active = [s for s in TRIM_SERVICES if sh("systemctl", "is-active", s).stdout.strip() == "active"]
     if active:
-        tips.append(f"optional: `sudo i7boost apply --trim-services` stops {', '.join(active)}")
+        tips.append(f"optional: `sudo cpupilot apply --trim-services` stops {', '.join(active)}")
     if tc:
         tips.append("CPU has thermally throttled: clean the fan/heatsink and replace thermal paste - "
-                    "on a 15-year-old laptop this is often the single biggest speed-up")
+                    "on an older laptop this is often the single biggest speed-up")
     if any("chrome" in l for l in p[:3]):
         tips.append("Chrome is a top consumer: enable chrome://settings/performance Memory Saver, keep tabs low, "
                     "and check chrome://gpu shows hardware acceleration")
@@ -164,8 +215,8 @@ def cmd_monitor(a):
                 load = [100 * (1 - (c[1] - p[1]) / max(1, c[0] - p[0])) for c, p in zip(cur, prev)]
                 h = hwmon()
                 cells = [f"cpu{i} {f:4d}MHz {l:3.0f}%" for i, (f, l) in enumerate(zip(freqs(), load))]
-                t = " ".join(f"{v:.0f}°C" for k, v in h.items() if k.startswith("Core"))
-                hot = max([v for k, v in h.items() if k.startswith("Core")] or [0])
+                t = " ".join(f"{v:.0f}°C" for v in cpu_temps(h))
+                hot = max(cpu_temps(h) or [0])
                 col = C["r"] if hot >= 90 else C["y"] if hot >= 80 else C["g"]
                 tc = throttle_counts() - base_tc
                 line = (f"{' | '.join(cells)} | {col}{t}{C['0']} | fan {h.get('Fan rpm', '?')} "
@@ -182,7 +233,7 @@ def build_bench():
     os.makedirs(CACHE, exist_ok=True)
     src = os.path.join(HERE, "bench.c")
     if not os.path.exists(src):
-        src = "/usr/local/share/i7boost/bench.c"
+        src = "/usr/local/share/cpupilot/bench.c"
     exe = os.path.join(CACHE, "bench")
     if not os.path.exists(exe) or os.path.getmtime(exe) < os.path.getmtime(src):
         print("compiling benchmark (gcc -O2 -march=native)...")
@@ -207,7 +258,7 @@ def cmd_bench(a):
     print(f"{'float  MFLOP/s':18}{row('fp_mflops')}")
     print(f"{'memcpy    MB/s':18}{row('mem_mbs')}")
     tc = throttle_counts() - tc0
-    print(f"\npeak core temp after run: {max([v for k, v in h.items() if k.startswith('Core')] or [0]):.0f}°C, "
+    print(f"\npeak core temp after run: {max(cpu_temps(h) or [0]):.0f}°C, "
           f"throttle events during run: {C['r'] if tc else C['g']}{tc}{C['0']}")
 
     hist_path = os.path.join(CACHE, "history.json")
@@ -239,8 +290,7 @@ def runtime_tuning(governor):
         p = f"{c}/cpufreq/scaling_governor"
         if os.path.exists(p):
             wr(p, governor)
-    if os.path.exists(f"{CPU}/cpufreq/boost"):
-        wr(f"{CPU}/cpufreq/boost", "1")
+    set_turbo_on()
     if os.path.exists(THP):
         wr(THP, "madvise")
     for q in glob.glob("/sys/block/sd*/queue"):
@@ -252,7 +302,7 @@ def runtime_tuning(governor):
 
 
 def cmd_boot(a):
-    """Called by i7boost.service at boot."""
+    """Called by cpupilot.service at boot."""
     need_root()
     cfg = json.load(open(BACKUP))
     runtime_tuning(cfg["profile_governor"])
@@ -261,7 +311,7 @@ def cmd_boot(a):
 def cmd_apply(a):
     need_root()
     os.makedirs(STATE_DIR, exist_ok=True)
-    governor = "performance" if a.profile == "performance" else "schedutil"
+    governor = pick_governor(a.profile)
     if os.path.exists(BACKUP):
         bk = json.load(open(BACKUP))      # keep the ORIGINAL backup across re-applies
         print("re-applying (original settings backup kept)")
@@ -269,7 +319,7 @@ def cmd_apply(a):
         bk = {
             "governor": rd(f"{CPU}/cpu0/cpufreq/scaling_governor"),
             "thp": re.search(r"\[(\w+)\]", rd(THP, "[always]")).group(1),
-            "sysctl": {k: rd("/proc/sys/" + k.replace(".", "/")) for k in SYSCTL},
+            "sysctl": {k: rd("/proc/sys/" + k.replace(".", "/")) for k in {**ZRAM_SYSCTL, **SYSCTL}},
             "schedulers": {q: re.search(r"\[(\S+)\]", rd(f"{q}/scheduler", "[none]")).group(1)
                            for q in glob.glob("/sys/block/sd*/queue")},
             "readahead": {q: rd(f"{q}/read_ahead_kb") for q in glob.glob("/sys/block/sd*/queue")},
@@ -278,13 +328,12 @@ def cmd_apply(a):
         }
     bk["profile_governor"] = governor
 
-    print(f"{C['b']}profile: {a.profile}{C['0']} (governor {governor}, turbo on)")
     runtime_tuning(governor)
-    print("  cpufreq governor, turbo, THP=madvise, SSD scheduler=none: applied")
+    print(f"  governor {governor}, turbo on, THP=madvise, SSD scheduler=none: applied")
 
     with open(SYSCTL_FILE, "w") as f:
-        f.write("# written by i7boost; remove with `sudo i7boost revert`\n")
-        f.writelines(f"{k} = {v}\n" for k, v in SYSCTL.items())
+        f.write("# written by cpupilot; remove with `sudo cpupilot revert`\n")
+        f.writelines(f"{k} = {v}\n" for k, v in sysctl_target().items())
     sh("sysctl", "-p", SYSCTL_FILE, check=True)
     print(f"  kernel VM tuning: {SYSCTL_FILE}")
 
@@ -297,16 +346,16 @@ def cmd_apply(a):
             print("  zram: lz4, 50% of RAM (takes effect after reboot)")
 
     # install a copy + boot unit so the sysfs settings survive reboots
-    os.makedirs("/usr/local/share/i7boost", exist_ok=True)
+    os.makedirs("/usr/local/share/cpupilot", exist_ok=True)
     if os.path.realpath(__file__) != INSTALLED:
         shutil.copy(os.path.realpath(__file__), INSTALLED)
     os.chmod(INSTALLED, 0o755)
     src = os.path.join(HERE, "bench.c")
-    if os.path.exists(src) and os.path.realpath(src) != "/usr/local/share/i7boost/bench.c":
-        shutil.copy(src, "/usr/local/share/i7boost/bench.c")
+    if os.path.exists(src) and os.path.realpath(src) != "/usr/local/share/cpupilot/bench.c":
+        shutil.copy(src, "/usr/local/share/cpupilot/bench.c")
     with open(UNIT_FILE, "w") as f:
         f.write(f"""[Unit]
-Description=i7boost CPU/IO tuning
+Description=cpupilot CPU/IO tuning
 After=sysinit.target
 
 [Service]
@@ -318,7 +367,7 @@ RemainAfterExit=yes
 WantedBy=multi-user.target
 """)
     sh("systemctl", "daemon-reload")
-    sh("systemctl", "enable", "i7boost.service")
+    sh("systemctl", "enable", "cpupilot.service")
     print(f"  boot persistence: {UNIT_FILE} -> {INSTALLED}")
 
     if a.trim_services:
@@ -340,11 +389,11 @@ WantedBy=multi-user.target
             open(GRUB, "w").write(txt)
             sh("/usr/sbin/update-grub", check=True)
         print(f"  {C['y']}CPU vulnerability mitigations disabled at next boot (Meltdown/Spectre/MDS){C['0']}")
-        print("    gain: often 10-30% on syscall/IO-heavy work on this pre-PCID-optimised CPU")
+        print("    gain: often 5-30% on syscall/IO-heavy work, most on older (pre-2018) CPUs")
         print("    cost: a malicious program or web page JS could read kernel/other-process memory")
 
     json.dump(bk, open(BACKUP, "w"), indent=1)
-    print(f"\n{C['g']}done.{C['0']} backup at {BACKUP}. Undo any time: sudo i7boost revert")
+    print(f"\n{C['g']}done.{C['0']} backup at {BACKUP}. Undo any time: sudo cpupilot revert")
     if a.mitigations_off or os.path.exists(ZRAM_CONF):
         print("reboot to activate zram/boot-time changes.")
 
@@ -354,7 +403,7 @@ def cmd_revert(_):
     if not os.path.exists(BACKUP):
         sys.exit("nothing to revert (no backup found)")
     bk = json.load(open(BACKUP))
-    sh("systemctl", "disable", "i7boost.service")
+    sh("systemctl", "disable", "cpupilot.service")
     for p in (UNIT_FILE, SYSCTL_FILE):
         if os.path.exists(p):
             os.remove(p)
@@ -382,7 +431,7 @@ def cmd_revert(_):
     for s in bk["services"]:
         sh("systemctl", "enable", "--now", s)
     os.remove(BACKUP)
-    print("reverted all i7boost changes (reboot to restore zram/grub settings).")
+    print("reverted all cpupilot changes (reboot to restore zram/grub settings).")
 
 
 def main():
@@ -397,7 +446,7 @@ def main():
     b.set_defaults(fn=cmd_bench)
     p = sub.add_parser("apply", help="apply tuning (root)")
     p.add_argument("--profile", choices=["performance", "balanced"], default="performance",
-                   help="performance = CPU always at turbo P-state (plugged in); balanced = schedutil (battery)")
+                   help="performance = performance governor (plugged in); balanced = schedutil/powersave (battery)")
     p.add_argument("--trim-services", action="store_true", help="disable " + ", ".join(TRIM_SERVICES))
     p.add_argument("--mitigations-off", action="store_true",
                    help="UNSAFE: boot with mitigations=off for extra speed (security trade-off)")

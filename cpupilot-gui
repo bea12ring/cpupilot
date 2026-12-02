@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""i7boost-gui: live CPU performance dashboard and controls for the i7-620M."""
+"""cpupilot-gui (CPU Pilot): live CPU performance dashboard and controls for Linux (Intel/AMD, any cpufreq driver)."""
 import collections, glob, os, re, subprocess, threading, time
 
 import gi
@@ -7,7 +7,7 @@ gi.require_version("Gtk", "3.0")
 from gi.repository import Gtk, GLib, Gdk  # noqa: E402
 
 CPU = "/sys/devices/system/cpu"
-HELPER = "/usr/local/sbin/i7boost-helper"
+HELPER = "/usr/local/sbin/cpupilot-helper"
 HERE = os.path.dirname(os.path.realpath(__file__))
 HIST = 120  # seconds of history in graphs
 COLORS = [(0.30, 0.60, 1.00), (1.00, 0.55, 0.24), (0.21, 0.70, 0.49), (0.62, 0.48, 0.92)]
@@ -29,17 +29,60 @@ def policy0():
     return f"{CPU}/cpu0/cpufreq"
 
 
+TEMP_CHIPS = ("coretemp", "k10temp", "zenpower", "cpu_thermal", "soc_thermal")
+
+
 def hwmon():
+    """{label: °C} for CPU temperature sensors, plus "fan" rpm from the first fan found."""
     out = {}
-    for d in glob.glob("/sys/class/hwmon/hwmon*"):
+    for d in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
         name = rd(f"{d}/name")
-        if name == "coretemp":
+        if name in TEMP_CHIPS:
             for t in sorted(glob.glob(f"{d}/temp*_input")):
-                out[rd(t.replace("_input", "_label"), "temp")] = int(rd(t, "0")) / 1000
-        elif name == "dell_smm":
-            for f in glob.glob(f"{d}/fan*_input"):
-                out["fan"] = int(rd(f, "0"))
+                label = rd(t.replace("_input", "_label")) or ("CPU" if name != "coretemp" else "temp")
+                out[label] = int(rd(t, "0")) / 1000
+        for f in sorted(glob.glob(f"{d}/fan*_input")):
+            v = rd(f)
+            if v.isdigit() and "fan" not in out:
+                out["fan"] = int(v)
+    if not any(k != "fan" for k in out):
+        z = rd("/sys/class/thermal/thermal_zone0/temp")
+        if z.lstrip("-").isdigit():
+            out["CPU"] = int(z) / 1000
     return out
+
+
+def turbo_state():
+    """True/False when the driver exposes turbo control, else None."""
+    nt = rd(f"{CPU}/intel_pstate/no_turbo")
+    if nt in ("0", "1"):
+        return nt == "0"
+    b = rd(f"{CPU}/cpufreq/boost") or rd(f"{CPU}/cpu0/cpufreq/boost")
+    return b == "1" if b in ("0", "1") else None
+
+
+def freq_steps():
+    """Selectable clock limits in kHz: the driver's P-state list, or 100 MHz steps for pstate drivers."""
+    listed = rd(f"{policy0()}/scaling_available_frequencies").split()
+    if listed:
+        return sorted(int(x) for x in listed)
+    lo = int(rd(f"{policy0()}/cpuinfo_min_freq", "0"))
+    hi = int(rd(f"{policy0()}/cpuinfo_max_freq", "0"))
+    if not hi:
+        return []
+    steps = list(range((lo + 99999) // 100000 * 100000, hi, 100000))
+    return sorted(set([lo] + steps + [hi]))
+
+
+def base_mhz():
+    """Nominal (non-turbo) clock in MHz, or 0 if unknown."""
+    b = rd(f"{policy0()}/base_frequency")
+    if b.isdigit():
+        return int(b) // 1000
+    if rd(f"{policy0()}/scaling_driver") == "acpi-cpufreq" and turbo_state() is not None:
+        return int(rd(f"{policy0()}/cpuinfo_max_freq", "0")) // 1000   # top P-state is the turbo request
+    m = re.search(r"@ ([\d.]+)GHz", rd("/proc/cpuinfo"))
+    return int(float(m.group(1)) * 1000) if m else 0
 
 
 def throttles():
@@ -133,7 +176,7 @@ class Graph(Gtk.DrawingArea):
 # ------------------------------------------------------------------ main window
 class App(Gtk.Window):
     def __init__(self):
-        super().__init__(title="i7boost")
+        super().__init__(title="CPU Pilot")
         self.set_default_size(1080, 720)
         self.set_icon_name("utilities-system-monitor")
         self.syncing = False
@@ -141,8 +184,13 @@ class App(Gtk.Window):
         self.base_throttle = throttles()
         self.n = ncpus()
         self.topo = topology()
-        self.avail_freqs = sorted(int(x) for x in rd(f"{policy0()}/scaling_available_frequencies").split())
+        self.avail_freqs = freq_steps()
         self.max_f = max(self.avail_freqs) if self.avail_freqs else 0
+        self.base = base_mhz()
+        # acpi-cpufreq exposes turbo as a top P-state 1 MHz above base (e.g. 2661 vs 2660)
+        fl = self.avail_freqs
+        self.turbo_step = (rd(f"{policy0()}/scaling_driver") == "acpi-cpufreq" and len(fl) > 1
+                           and fl[-1] - fl[-2] <= 1000)
 
         css = Gtk.CssProvider()
         css.load_from_data(b"""
@@ -155,7 +203,7 @@ class App(Gtk.Window):
         """)
         Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
 
-        hb = Gtk.HeaderBar(show_close_button=True, title="i7boost")
+        hb = Gtk.HeaderBar(show_close_button=True, title="CPU Pilot")
         model = next((l.split(":", 1)[1].strip() for l in open("/proc/cpuinfo") if l.startswith("model name")), "CPU")
         hb.set_subtitle(re.sub(r"\s+", " ", model))
         self.set_titlebar(hb)
@@ -163,7 +211,7 @@ class App(Gtk.Window):
         root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         self.add(root)
         self.infobar = Gtk.InfoBar(message_type=Gtk.MessageType.WARNING, show_close_button=False)
-        self.infobar.get_content_area().add(Gtk.Label(label="Controls need the i7boost helper installed (one-time, asks for your password)."))
+        self.infobar.get_content_area().add(Gtk.Label(label="Controls need the CPU Pilot helper installed (one-time, asks for your password)."))
         self.infobar.add_button("Install helper", 1)
         self.infobar.connect("response", lambda *_: self.install_helper())
         root.pack_start(self.infobar, False, False, 0)
@@ -217,14 +265,18 @@ class App(Gtk.Window):
             self.stats[key] = v
         box.pack_start(stats, False, False, 0)
 
-        top = self.max_f / 1000
-        self.g_freq = Graph("Clock speed", "MHz", 0, 3500, [(3333, "max turbo 3333"), (2661, "turbo step / base")], 170)
+        top = max(self.max_f // 1000, self.base)
+        marks = [(self.base, f"base {self.base}")] if self.base else []
+        self.g_freq = Graph("Clock speed", "MHz", 0, self.nice_ceiling(top * 1.3), marks, 170)
         self.g_load = Graph("CPU usage", "%", 0, 100, (), 130)
         self.g_temp = Graph("Temperature", "°C", 30, 105, [(95, "high 95")], 140)
         for g in (self.g_freq, self.g_load, self.g_temp):
             box.pack_start(g, True, True, 0)
-        self.top_mhz = top
         return box
+
+    @staticmethod
+    def nice_ceiling(v):
+        return max(500, int((v + 499) // 500 * 500))
 
     def row(self, grid, r, text, widget, hint=None):
         lab = Gtk.Label(label=text, xalign=0, hexpand=True)
@@ -242,8 +294,8 @@ class App(Gtk.Window):
         fr = Gtk.Frame(label=" Quick profiles ")
         pb = Gtk.Box(spacing=6, margin=8, homogeneous=True)
         for name, key, tip in (("Max\nperformance", "max", "Turbo on, performance governor, all threads online"),
-                               ("Balanced", "balanced", "Turbo on, schedutil governor: fast when busy, saves power when idle"),
-                               ("Cool &\nquiet", "quiet", "Turbo off, clock capped ~1.7 GHz: cooler, quieter fan, longer battery")):
+                               ("Balanced", "balanced", "Turbo on, load-following governor: fast when busy, saves power when idle"),
+                               ("Cool &\nquiet", "quiet", "Turbo off, clock capped at ~60%: cooler, quieter fan, longer battery")):
             b = Gtk.Button(label=name, tooltip_text=tip)
             b.get_child().set_justify(Gtk.Justification.CENTER)
             b.connect("clicked", lambda _b, k=key: self.helper("profile", k))
@@ -255,7 +307,7 @@ class App(Gtk.Window):
         g = Gtk.Grid(row_spacing=10, column_spacing=10, margin=10)
         self.sw_boost = Gtk.Switch()
         self.sw_boost.connect("notify::active", lambda s, _p: self.user_change("boost", "1" if s.get_active() else "0"))
-        self.row(g, 0, "Turbo Boost", self.sw_boost, "Lets the CPU run above 2.67 GHz (up to 3.33 GHz on one core)")
+        self.row(g, 0, "Turbo Boost", self.sw_boost, "Lets the CPU run above its base clock when cooling allows")
         self.sw_smt = Gtk.Switch()
         self.sw_smt.connect("notify::active", lambda s, _p: self.user_change("smt", "on" if s.get_active() else "off"))
         self.row(g, 1, "Hyper-Threading", self.sw_smt, "2 threads per core. Off = 2 threads total; rarely faster")
@@ -263,11 +315,11 @@ class App(Gtk.Window):
         for gname in rd(f"{policy0()}/scaling_available_governors").split():
             self.cb_gov.append(gname, gname)
         self.cb_gov.connect("changed", lambda c: self.user_change("governor", c.get_active_id()))
-        self.row(g, 2, "Governor", self.cb_gov, "performance = always top speed; schedutil = scales with load")
+        self.row(g, 2, "Governor", self.cb_gov, "performance = always top speed; schedutil/powersave = scales with load")
         self.cb_max = Gtk.ComboBoxText()
         self.cb_min = Gtk.ComboBoxText()
         for f in sorted(self.avail_freqs, reverse=True):
-            lbl = f"{f // 1000} MHz" + (" (turbo)" if f == self.max_f and len(self.avail_freqs) > 1 else "")
+            lbl = f"{f // 1000} MHz" + (" (turbo)" if f == self.max_f and self.turbo_step else "")
             self.cb_max.append(str(f), lbl)
             self.cb_min.append(str(f), lbl)
         self.cb_max.connect("changed", lambda c: self.user_change("maxfreq", c.get_active_id()))
@@ -348,7 +400,7 @@ class App(Gtk.Window):
             self.status.set_text(f"failed: {' '.join(args)}: {(r.stderr or r.stdout).strip().splitlines()[-1:]}")
         if show and (r.stdout or r.stderr):
             d = Gtk.MessageDialog(transient_for=self, message_type=Gtk.MessageType.INFO,
-                                  buttons=Gtk.ButtonsType.OK, text=f"i7boost {' '.join(args)}")
+                                  buttons=Gtk.ButtonsType.OK, text=f"cpupilot {' '.join(args)}")
             d.format_secondary_text(re.sub(r"\x1b\[[0-9;]*m", "", (r.stdout + r.stderr).strip()))
             d.run()
             d.destroy()
@@ -356,6 +408,9 @@ class App(Gtk.Window):
         return False
 
     def install_helper(self):
+        if not os.path.exists(os.path.join(HERE, "install.sh")):
+            self.status.set_text("helper missing: run `sudo ./install.sh` from the cpupilot source folder")
+            return
         self.status.set_text("installing helper …")
 
         def work():
@@ -370,7 +425,11 @@ class App(Gtk.Window):
         self.bench_out.set_text("running…")
 
         def work():
-            r = subprocess.run([os.path.join(HERE, "i7boost"), "bench", "--quick"], capture_output=True, text=True)
+            cli = next((c for c in (os.path.join(HERE, "cpupilot"), "/usr/local/sbin/cpupilot") if os.path.exists(c)), None)
+            if not cli:
+                GLib.idle_add(self.bench_done, "cpupilot CLI not found")
+                return
+            r = subprocess.run([cli, "bench", "--quick"], capture_output=True, text=True)
             out = re.sub(r"\x1b\[[0-9;]*m", "", r.stdout + r.stderr)
             lines = [l for l in out.splitlines() if l.strip() and not l.startswith(("  running", "compiling", "saved"))]
             GLib.idle_add(self.bench_done, "\n".join(lines))
@@ -388,7 +447,9 @@ class App(Gtk.Window):
         try:
             self.infobar.set_visible(not os.path.exists(HELPER))
             self.infobar.set_no_show_all(True)
-            self.sw_boost.set_active(rd(f"{CPU}/cpufreq/boost") == "1")
+            ts = turbo_state()
+            self.sw_boost.set_active(bool(ts))
+            self.sw_boost.set_sensitive(ts is not None)
             smt = rd(f"{CPU}/smt/control")
             self.sw_smt.set_active(smt == "on")
             self.sw_smt.set_sensitive(smt in ("on", "off"))
@@ -398,7 +459,7 @@ class App(Gtk.Window):
                     cb.set_active_id(v)
             for i, s in self.sw_online.items():
                 s.set_active(rd(f"{CPU}/cpu{i}/online", "1") == "1")
-            tuned = os.path.exists("/etc/systemd/system/i7boost.service")
+            tuned = os.path.exists("/etc/systemd/system/cpupilot.service")
             self.tune_state.set_markup(f"Status: <b>{'applied' if tuned else 'not applied'}</b>")
         finally:
             self.syncing = False
@@ -428,17 +489,19 @@ class App(Gtk.Window):
             else:
                 f_lab.set_text(f"{mhz} MHz")
                 bar.set_value(use or 0)
-                tag = " · turbo" if mhz > 2700 else ""
+                tag = " · turbo" if self.base and mhz > self.base + 50 else ""
                 u_lab.set_text(f"{use or 0:.0f}% busy{tag}")
                 if use is not None:
                     total_busy.append(use)
             col = COLORS[i % len(COLORS)]
             self.g_freq.push(f"cpu{i}", mhz if online else None, col)
+            if mhz > self.g_freq.ymax:
+                self.g_freq.ymax = self.nice_ceiling(mhz * 1.1)
         self.prev_stat = stat
         self.g_load.push("all", sum(total_busy) / len(total_busy) if total_busy else 0, COLORS[2])
 
         h = hwmon()
-        cores = [(k, v) for k, v in h.items() if k.startswith("Core")]
+        cores = [(k, v) for k, v in h.items() if k != "fan"]
         for j, (k, v) in enumerate(cores):
             self.g_temp.push(k, v, COLORS[(j + 1) % len(COLORS)])
         hot = max([v for _, v in cores] or [0])
